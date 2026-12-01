@@ -190,9 +190,12 @@ def build_search_query(question: str, chat_history: list) -> str:
         combined = f"{combined} KEC 규정 시설 기준"
     return combined
 
-# [개선 2] 하이브리드 검색(조항번호 직접 매칭 + 설비명 키워드 가산점 + 벡터 유사도)
 def retrieve_kec_sources(question: str, chat_history: list, top_k: int = 5):
     q_clean = question.strip()
+
+    # 모호한 광범위 입력 사전 차단
+    if q_clean in {"전체내용", "전체", "전체 내용", "목차", "요약", "전부", "다 알려줘"}:
+        return [], ""
 
     clause_nums = re.findall(r"\b\d{3}(?:\.\d+)*\b", q_clean)
     exact_indices = []
@@ -204,11 +207,11 @@ def retrieve_kec_sources(question: str, chat_history: list, top_k: int = 5):
 
     search_query = build_search_query(q_clean, chat_history)
     stopwords = {
-        "기준", "알려줘", "규정", "어떻게", "무엇", "관련", "내용",
-        "설비", "시설", "방법", "대해", "궁금해", "전로", "공사",
+        "kec", "기준", "알려줘", "규정", "어떻게", "무엇", "관련", "내용",
+        "설비", "시설", "방법", "대해", "궁금해", "전로", "공사", "전체내용", "전체",
     }
     raw_words = re.findall(r"[가-힣a-zA-Z0-9]{2,}", search_query)
-    keywords = [w.lower() for w in raw_words if w not in stopwords and not re.fullmatch(r"\d+", w)]
+    keywords = [w.lower() for w in raw_words if w.lower() not in stopwords and not re.fullmatch(r"\d+", w)]
 
     q_res = client.models.embed_content(
         model="gemini-embedding-001",
