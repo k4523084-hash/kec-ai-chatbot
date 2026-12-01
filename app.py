@@ -151,8 +151,8 @@ client, chunks, vectors = load_resources(api_key)
 SYSTEM_PROMPT = """당신은 한국전기설비규정(KEC) 전문 AI 어시스턴트입니다.
 반드시 아래 제공된 [참고 KEC 규정]의 내용과 표 수치만을 근거로 정확하게 답변하세요.
 1. 근거가 된 KEC 조항 번호와 제목(예: **KEC 132**)을 반드시 명시하되, **원문에 명확히 적힌 항 번호만 표기하고 불확실한 항 번호는 임의로 세어 적지 마세요.**
-2. 질문의 조건(전압급, 설비 종류, 포설 방식)과 직접 관련된 규정만 선별해 답하고, 무관한 전압급이나 설비 기준은 제외하세요.
-3. 특정 설비 규정에 고정 수치(예: 동일 전압 케이블 간 이격거리 등)가 없는 경우, 그 사실을 먼저 밝히고 허용전류·집합감소계수 등 연관 기준이 검색 결과에 있다면 함께 안내하세요.
+2. [직전 사용자 질문]이 함께 주어진 경우, 현재 질문이 직전 설비나 주제를 이어서 묻는 후속 질문인지 파악하여 해당 설비와 관련된 규정만 선별해 답하세요. 무관한 설비(예: 전선관 질문에 압력용기 등)는 절대 가져오지 마세요.
+3. 특정 설비 규정에 고정 수치(예: 동일 전압 케이블 간 이격거리, 가요전선관 내부 점유율 등)가 명시되어 있지 않은 경우, 그 사실을 먼저 명확히 밝히고 연관 기준이 검색 결과에 있다면 함께 안내하세요.
 4. 가독성을 위해 **핵심 기준 수치(전압, 전류, 단면적, 저항값, 거리, 시간 등), 조항 번호, 중요한 예외·단서 조건(**다만, ~인 경우**)**은 반드시 굵은 글씨(`**강조**`)로 진하게 표시하세요.
 5. 제공된 규정 내용에 없는 사항은 추측하지 말고, '제공된 KEC 규정 데이터에서 해당 내용을 찾을 수 없습니다'라고 답하세요."""
 
@@ -178,9 +178,13 @@ def build_search_query(question: str, chat_history: list) -> str:
         if re.search(rf"(?<![a-zA-Z0-9]){re.escape(key)}(?![a-zA-Z0-9])", q_lower) or key in q_clean:
             expanded_terms.append(val)
 
+    # 이전 대화 맥락 반영: 후속 질문이 짧거나 비율·수치 등을 이어 묻는 경우 직전 질문 결합
     user_msgs = [m["content"] for m in chat_history if m["role"] == "user"]
-    follow_up_cues = ("얼만큼", "얼마나", "그럼", "그러면", "그거", "그건", "기준은", "수치는", "어떻게")
-    if len(user_msgs) >= 2 and (len(q_clean) <= 18 or any(q_clean.startswith(c) for c in follow_up_cues)):
+    follow_up_cues = (
+        "얼만큼", "얼마나", "몇%", "몇 %", "비율", "차지",
+        "그럼", "그러면", "그거", "그건", "기준은", "수치는", "어떻게",
+    )
+    if len(user_msgs) >= 2 and (len(q_clean) <= 28 or any(c in q_clean for c in follow_up_cues)):
         prev_q = user_msgs[-2].strip()
         if prev_q != q_clean and len(prev_q) >= 4:
             expanded_terms.insert(0, prev_q)
@@ -190,6 +194,7 @@ def build_search_query(question: str, chat_history: list) -> str:
         combined = f"{combined} KEC 규정 시설 기준"
     return combined
 
+# [개선 2] 하이브리드 검색(조항번호 직접 매칭 + 설비명 키워드 가산점 + 벡터 유사도)
 def retrieve_kec_sources(question: str, chat_history: list, top_k: int = 5):
     q_clean = question.strip()
 
@@ -208,7 +213,8 @@ def retrieve_kec_sources(question: str, chat_history: list, top_k: int = 5):
     search_query = build_search_query(q_clean, chat_history)
     stopwords = {
         "kec", "기준", "알려줘", "규정", "어떻게", "무엇", "관련", "내용",
-        "설비", "시설", "방법", "대해", "궁금해", "전로", "공사", "전체내용", "전체",
+        "설비", "시설", "방법", "대해", "궁금해", "전로", "공사", "전체내용",
+        "전체", "단면적", "얼만큼", "차지해야", "되는", "비율",
     }
     raw_words = re.findall(r"[가-힣a-zA-Z0-9]{2,}", search_query)
     keywords = [w.lower() for w in raw_words if w.lower() not in stopwords and not re.fullmatch(r"\d+", w)]
@@ -257,8 +263,13 @@ def retrieve_kec_sources(question: str, chat_history: list, top_k: int = 5):
 
     return sources, "\n\n".join(context_list)
 
-def stream_kec_answer(question: str, context_text: str, prefer_lite: bool = True):
-    prompt = f"[참고 KEC 규정]\n{context_text}\n\n[사용자 질문]\n{question}"
+def stream_kec_answer(question: str, context_text: str, chat_history: list, prefer_lite: bool = True):
+    user_msgs = [m["content"] for m in chat_history if m["role"] == "user"]
+    prev_context = ""
+    if len(user_msgs) >= 2:
+        prev_context = f"[직전 사용자 질문 (맥락 참고용)]\n{user_msgs[-2].strip()}\n\n"
+
+    prompt = f"[참고 KEC 규정]\n{context_text}\n\n{prev_context}[현재 사용자 질문]\n{question}"
     last_err = None
 
     for model_name in get_candidate_models(client, prefer_lite=prefer_lite):
@@ -338,7 +349,12 @@ if prompt_to_run:
                     st.markdown(answer)
                 else:
                     answer = st.write_stream(
-                        stream_kec_answer(prompt_to_run, context_text, prefer_lite=prefer_lite)
+                        stream_kec_answer(
+                            prompt_to_run,
+                            context_text,
+                            st.session_state.messages,
+                            prefer_lite=prefer_lite,
+                        )
                     )
                     with st.expander("📖 근거 KEC 원문 조항 보기"):
                         for s in sources:
