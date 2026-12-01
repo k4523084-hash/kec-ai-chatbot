@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 from google import genai
 from google.genai import types
 import gspread
@@ -27,9 +28,9 @@ st.markdown(
 )
 
 st.title("⚡ KEC(한국전기설비규정) AI 어시스턴트")
-st.caption("1,233페이지 분량의 KEC 원문 및 표 데이터를 기반으로 조항과 기준 수치를 찾아드립니다.")
+st.caption("1,233페이지 분량의 현행 KEC 원문 및 표 데이터를 기반으로 조항과 기준 수치를 찾아드립니다. (시험 일정·타 규정은 제외)")
 
-# 1. 배포 환경(Streamlit Secrets) 또는 환경변수에서 API 키 자동 로드
+# 1. API 키 로드
 api_key = ""
 try:
     if "GEMINI_API_KEY" in st.secrets:
@@ -48,7 +49,6 @@ with st.sidebar:
             "Gemini API 키를 입력하세요",
             type="password",
             placeholder="발급받은 API 키 붙여넣기",
-            help="배포 시 Streamlit Cloud의 Secrets에 GEMINI_API_KEY를 등록하면 이 창은 자동으로 숨겨집니다.",
         )
         st.divider()
 
@@ -58,11 +58,11 @@ with st.sidebar:
         ["⚡ 빠른 답변 (기본)", "🔍 정밀 분석 (복합 조항)"],
         index=0,
     )
-    st.caption("일반 조항·수치 조회는 '빠른 답변'으로 1~2초 만에 출력되며, 여러 단서 조항 비교가 필요할 때 '정밀 분석'을 선택하세요.")
+    st.caption("일반 조항·수치 조회는 '빠른 답변', 여러 단서 조항과 연관 규정 비교가 필요할 때는 '정밀 분석'을 선택하세요.")
     st.divider()
 
     st.header("💡 사용 안내")
-    st.markdown("- 실무 기준, 절연내력 시험전압, 접지, ESS 시설 기준 등을 질문해 보세요.\n- 답변 하단의 **[근거 KEC 원문 조항 보기]**를 누르면 실제 규정 조항과 표를 확인할 수 있습니다.")
+    st.markdown("- 실무 기준, 절연내력 시험전압, 접지, 전선관, ESS 시설 기준 등을 질문해 보세요.\n- 답변 하단의 **[근거 KEC 원문 조항 보기]**를 누르면 실제 규정 조항과 표를 확인할 수 있습니다.")
     st.divider()
 
     st.subheader("자주 묻는 예시 질문")
@@ -148,15 +148,66 @@ client, chunks, vectors = load_resources(api_key)
 
 SYSTEM_PROMPT = """당신은 한국전기설비규정(KEC) 전문 AI 어시스턴트입니다.
 반드시 아래 제공된 [참고 KEC 규정]의 내용과 표 수치만을 근거로 정확하게 답변하세요.
-1. 답변할 때 근거가 된 KEC 조항 번호와 제목(예: **KEC 132**)을 반드시 명시하세요.
-2. 가독성을 높이기 위해 **핵심 기준 수치(전압, 전류, 단면적, 저항값, 거리, 시간 등), 조항 번호, 중요한 예외·단서 조건(**다만, ~인 경우**)**은 반드시 굵은 글씨(`**강조할 내용**`)로 진하게 표시하세요.
-3. 표에 있는 수치와 단서 조항을 빠뜨리지 말고 정확히 안내하세요.
-4. 제공된 규정 내용에 없는 사항은 추측해서 지어내지 말고, '제공된 KEC 규정 데이터에서 해당 내용을 찾을 수 없습니다'라고 답하세요."""
+1. 답변할 때 근거가 된 KEC 조항 번호와 제목(예: **KEC 132**)을 반드시 명시하되, **원문에 명확히 적힌 항 번호만 표기하고 불확실한 항 번호는 임의로 세어 적지 마세요.**
+2. 질문의 조건(전압급, 설비 종류, 포설 방식)과 직접 관련된 규정만 선별해 답하고, 질문과 무관한 다른 전압급이나 설비 기준은 혼동되지 않게 구분하거나 제외하세요.
+3. 특정 설비 규정에 고정 수치(예: 동일 전압 케이블 간 이격거리 등)가 없는 경우, 그 사실을 먼저 명확히 밝히고 허용전류·집합감소계수 등 연관 기준이 검색 결과에 있다면 함께 안내하세요.
+4. 가독성을 높이기 위해 **핵심 기준 수치(전압, 전류, 단면적, 저항값, 거리, 시간 등), 조항 번호, 중요한 예외·단서 조건(**다만, ~인 경우**)**은 반드시 굵은 글씨(`**강조할 내용**`)로 진하게 표시하세요.
+5. 제공된 규정 내용에 없는 사항은 추측해서 지어내지 말고, '제공된 KEC 규정 데이터에서 해당 내용을 찾을 수 없습니다'라고 답하세요."""
 
-def retrieve_kec_sources(question: str, top_k: int = 3):
+# [개선 1] 구어체·현장용어·영문약어 확장 및 후속질문 맥락 보정 함수
+SYNONYM_MAP = {
+    "ess": "ESS 전기저장장치 이차전지",
+    "ecc": "ECC 등전위본딩도체 보호도체 접지",
+    "조가용선": "조가용선 조가선 가공전선",
+    "크레인": "크레인 호이스트 이동기중기 시설",
+    "집": "주택 주거용 옥내배선",
+    "가정집": "주택 주거용 옥내배선",
+    "누전차단기": "누전차단기 지락차단장치",
+    "글로벌": "글로벌접지시스템 접지",
+    "내부단면적": "내부단면적 전선 단면적 점유율",
+}
+
+def build_search_query(question: str, chat_history: list) -> str:
+    q_clean = question.strip()
+    expanded_terms = [q_clean]
+
+    q_lower = q_clean.lower()
+    for key, val in SYNONYM_MAP.items():
+        if re.search(rf"(?<![a-zA-Z0-9]){re.escape(key)}(?![a-zA-Z0-9])", q_lower) or key in q_clean:
+            expanded_terms.append(val)
+
+    # 이전 대화 맥락 반영: 후속 질문이 짧거나 주어가 생략된 경우 직전 사용자 질문 결합
+    user_msgs = [m["content"] for m in chat_history if m["role"] == "user"]
+    follow_up_cues = ("얼만큼", "얼마나", "그럼", "그러면", "그거", "그건", "기준은", "수치는", "어떻게")
+    if len(user_msgs) >= 2 and (len(q_clean) <= 18 or any(q_clean.startswith(c) for c in follow_up_cues)):
+        prev_q = user_msgs[-2].strip()
+        if prev_q != q_clean and len(prev_q) >= 4:
+            expanded_terms.insert(0, prev_q)
+
+    combined = " ".join(dict.fromkeys(expanded_terms))
+    # 한 단어짜리 짧은 검색어(숫자 제외)에 KEC 문맥 보강
+    if len(combined) <= 8 and not re.fullmatch(r"[\d\.]+", combined):
+        combined = f"{combined} KEC 규정 시설 기준"
+    return combined
+
+# [개선 2] 하이브리드 검색(조항번호 직접 매칭 + 벡터 검색) 및 유사도 임계값 적용
+def retrieve_kec_sources(question: str, chat_history: list, top_k: int = 5):
+    q_clean = question.strip()
+
+    # 조항 번호 단독 또는 포함 질의 감지 (예: 112.8, 232.41.1, KEC 142.6)
+    clause_nums = re.findall(r"\b\d{3}(?:\.\d+)*\b", q_clean)
+    exact_indices = []
+    if clause_nums:
+        for idx, c in enumerate(chunks):
+            title = c.get("title", "")
+            if any(num in title for num in clause_nums):
+                exact_indices.append(idx)
+
+    search_query = build_search_query(q_clean, chat_history)
+
     q_res = client.models.embed_content(
         model="gemini-embedding-001",
-        contents=question,
+        contents=search_query,
         config=types.EmbedContentConfig(
             task_type="RETRIEVAL_QUERY",
             output_dimensionality=768,
@@ -166,11 +217,23 @@ def retrieve_kec_sources(question: str, top_k: int = 3):
     q_vec = q_vec / np.maximum(np.linalg.norm(q_vec), 1e-12)
 
     scores = np.dot(vectors, q_vec)
-    top_indices = np.argsort(scores)[::-1][:top_k]
+    max_score = float(np.max(scores))
+
+    # [개선 3] 유사도 임계값 필터링 ("전체내용", "2027 범위" 등 모호/범위 외 질의 차단)
+    if not exact_indices and max_score < 0.43:
+        return [], ""
+
+    vec_indices = [int(i) for i in np.argsort(scores)[::-1][: top_k * 2]]
+    merged_indices = []
+    for idx in exact_indices + vec_indices:
+        if idx not in merged_indices:
+            merged_indices.append(idx)
+        if len(merged_indices) >= top_k:
+            break
 
     context_list = []
     sources = []
-    for idx in top_indices:
+    for idx in merged_indices:
         c = chunks[idx]
         sources.append({"title": c["title"], "content": c["content"]})
         context_list.append(f"### 조항: {c['title']}\n{c['content']}")
@@ -234,7 +297,7 @@ if prompt_to_run:
         st.warning("베타 테스트 기간 중 1회 접속당 최대 20회까지 질문할 수 있습니다. 새로고침 후 다시 이용해 주세요.")
     else:
         prefer_lite = "빠른" in answer_mode
-        top_k = 3 if prefer_lite else 5
+        top_k = 5 if prefer_lite else 7
 
         st.session_state.messages.append({"role": "user", "content": prompt_to_run})
         with st.chat_message("user"):
@@ -243,17 +306,28 @@ if prompt_to_run:
         with st.chat_message("assistant"):
             try:
                 with st.spinner("KEC 관련 조항을 찾는 중..."):
-                    sources, context_text = retrieve_kec_sources(prompt_to_run, top_k=top_k)
+                    sources, context_text = retrieve_kec_sources(
+                        prompt_to_run,
+                        st.session_state.messages,
+                        top_k=top_k,
+                    )
 
-                answer = st.write_stream(
-                    stream_kec_answer(prompt_to_run, context_text, prefer_lite=prefer_lite)
-                )
-
-                with st.expander("📖 근거 KEC 원문 조항 보기"):
-                    for s in sources:
-                        st.markdown(f"**{s['title']}**")
-                        st.text(s["content"])
-                        st.divider()
+                if not sources:
+                    answer = (
+                        "입력하신 내용과 일치하는 **현행 KEC 규정 조항**을 찾지 못했습니다.\n\n"
+                        "- **설비명 + 기준** 형태로 구체적으로 입력해 보세요. *(예: `크레인 시설 기준`, `저압 전로 누설전류 기준`, `KEC 142.6`)*\n"
+                        "- 시험 일정이나 내선규정 등 KEC 외의 내용은 지원하지 않습니다."
+                    )
+                    st.markdown(answer)
+                else:
+                    answer = st.write_stream(
+                        stream_kec_answer(prompt_to_run, context_text, prefer_lite=prefer_lite)
+                    )
+                    with st.expander("📖 근거 KEC 원문 조항 보기"):
+                        for s in sources:
+                            st.markdown(f"**{s['title']}**")
+                            st.text(s["content"])
+                            st.divider()
 
                 st.session_state.messages.append({
                     "role": "assistant",
